@@ -28,12 +28,16 @@ Any static host works (open `index.html` through a web server; the service worke
 
 Because the CAP ID is not a password, anyone who knows an ID could read or overwrite that checklist. Store only checklist ticks (as this app does) — no personal data.
 
-### Setup for option B
-1. Create a new Google Sheet.
-2. Extensions → Apps Script → paste `apps-script/Code.gs`.
-3. Deploy → New deployment → Web app → Execute as **Me**, access **Anyone** → Deploy.
-4. Copy the Web App URL into `SYNC_URL` in `js/config.js`.
-The app then syncs on open and after each change, and falls back to local storage when offline. Newest change wins.
+### Setup for option B (Google Sheets sync)
+1. Go to sheets.google.com and create a new blank Sheet (name it e.g. "Commander Guide Data").
+2. In the Sheet: Extensions > Apps Script. Delete the sample code, paste `apps-script/Code.gs`, Save.
+3. Deploy > New deployment > gear icon > Web app. Execute as **Me**, Who has access **Anyone**. Deploy and approve the permission prompts (Advanced > Go to project).
+4. Copy the Web App URL (ends in `/exec`) into `SYNC_URL` in `js/config.js` and upload that file.
+5. After any later change to `Code.gs`: Deploy > Manage deployments > pencil > Version: **New version** > Deploy (the URL stays the same).
+
+How sync works: one row per CAP ID. Every checklist item has its own timestamp. On open, on coming back online, when the app returns to the foreground, and after each change, the app downloads the sheet row, **merges** it item by item with the copy on the device (newest change per item wins), uploads anything the sheet is missing, and the script merges again on the server. Progress saved on a device before sync was turned on is uploaded automatically the first time that device opens the app. A one-time copy of the device data is kept in localStorage (`cap_checklist_presync_<id>`) as a safety net. The "Synced" line on the checklist can be tapped to sync now.
+
+Limits: device clocks decide "newest" (a badly wrong clock can win a conflict); the CAP ID is not a password, so keep only checklist ticks in the sheet and treat the Sheet and the web app URL as semi-public.
 
 ## Progress report
 The Report tab builds a plain-text summary and opens the user's email app via `mailto:` (works on every device, free, no server). A "Copy" button is included as backup. The recipient address and name are remembered on the device.
