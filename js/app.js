@@ -18,7 +18,7 @@
   };
 
   let capId = "";
-  let state = { done: {}, updated: 0 };
+  let state = { done: {}, ts: {}, updated: 0 };
   const allItems = C.groups.flatMap(g => g.items);
 
   // ---------- rich text: [[CAPR 39-2]], [[key|label]], **bold** ----------
@@ -58,13 +58,13 @@
     renderAll();
     const h = location.hash.slice(1);
     go(pages.includes(h) ? h : "home", false);
-    await pull();
+    await syncNow();
   }
 
   // ---------- state ----------
   const key = () => "cap_checklist_" + capId;
   function loadLocal() {
-    try { state = JSON.parse(ls.get(key())) || { done: {}, updated: 0 }; } catch (e) { state = { done: {}, updated: 0 }; }
+    try { state = norm(JSON.parse(ls.get(key()))); } catch (e) { state = norm(null); }
     $("#toEmail").value = ls.get("cap_report_to") || CFG.DEFAULT_REPORT_EMAIL || "";
     $("#yourName").value = ls.get("cap_report_name") || "";
     openGroup = ls.get(groupKey()) || "";
@@ -72,36 +72,79 @@
   function save() {
     state.updated = Date.now();
     ls.set(key(), JSON.stringify(state));
-    push();
+    if (CFG.SYNC_URL) { ls.set(dirtyKey(), "1"); push(); }
   }
 
-  // Optional cloud sync (Google Apps Script web app)
-  async function pull() {
+  // ---------- Google Sheets sync (optional; see README) ----------
+  // Each checklist item carries its own timestamp (state.ts[id]) so two devices - or an
+  // old local copy and the sheet - are MERGED item by item instead of one overwriting the other.
+  // Clearing an item keeps its timestamp but drops its value, so a clear also syncs.
+  function norm(s) {
+    s = s && typeof s === "object" ? s : {};
+    const out = { done: {}, ts: {}, updated: Number(s.updated) || 0 };
+    const legacy = out.updated || 1;                      // data saved before per-item stamps
+    for (const [k, v] of Object.entries(s.done || {})) if (v) { out.done[k] = v; out.ts[k] = Number((s.ts || {})[k]) || legacy; }
+    for (const [k, t] of Object.entries(s.ts || {})) if (!(k in out.ts)) out.ts[k] = Number(t) || 0;
+    return out;
+  }
+  function merge(a, b) {
+    const out = { done: {}, ts: {}, updated: Math.max(a.updated || 0, b.updated || 0) };
+    new Set([...Object.keys(a.ts), ...Object.keys(b.ts)]).forEach(k => {
+      const ta = a.ts[k] || 0, tb = b.ts[k] || 0, va = a.done[k] || "", vb = b.done[k] || "";
+      let t, v;
+      if (ta !== tb) { t = Math.max(ta, tb); v = ta > tb ? va : vb; }
+      else { t = ta; v = va > vb ? va : vb; }              // same stamp: deterministic pick
+      out.ts[k] = t; if (v) out.done[k] = v;
+    });
+    return out;
+  }
+  const same = (a, b) => JSON.stringify([a.done, a.ts]) === JSON.stringify([b.done, b.ts]);
+  const dirtyKey = () => "cap_dirty_" + capId;
+  const backupKey = () => "cap_checklist_presync_" + capId;
+  const signedIn = () => !!capId && !$("#app").hidden;
+
+  let syncing = false, again = false, pushTimer;
+  function push() { clearTimeout(pushTimer); pushTimer = setTimeout(syncNow, 600); }
+  async function syncNow() {
     if (!CFG.SYNC_URL) { setSync("Saved on this device only"); return; }
+    if (!signedIn()) return;
+    if (syncing) { again = true; return; }
+    syncing = true;
+    const id = capId;
     try {
       setSync("Syncing…");
-      const r = await fetch(`${CFG.SYNC_URL}?id=${encodeURIComponent(capId)}`);
-      const remote = await r.json();
-      if (remote && remote.done && (remote.updated || 0) > (state.updated || 0)) {
-        state = { done: remote.done, updated: remote.updated };
+      // one-time safety copy of whatever is on this device before any merge happens
+      if (!ls.get(backupKey()) && ls.get(key())) ls.set(backupKey(), ls.get(key()));
+      const r = await fetch(`${CFG.SYNC_URL}?id=${encodeURIComponent(id)}`);
+      const rj = await r.json();
+      if (!rj || rj.error) throw new Error("bad response");
+      const remote = norm(rj);
+      let merged = merge(state, remote);
+      if (!same(merged, remote)) {                          // the sheet is missing something we have: upload
+        const pr = await fetch(CFG.SYNC_URL, { method: "POST", headers: { "Content-Type": "text/plain" },
+          body: JSON.stringify({ id, done: state.done, ts: state.ts, updated: state.updated }) });
+        const pj = await pr.json();
+        if (!pj || pj.ok !== true) throw new Error("save failed");
+        if (pj.state) merged = merge(merged, norm(pj.state));
+      }
+      if (id !== capId) return;                             // user switched IDs mid-sync
+      if (!same(merged, state)) {
+        state = merged;
         ls.set(key(), JSON.stringify(state));
         renderChecklist(); updateProgress();
       }
+      ls.set(dirtyKey(), "");
       setSync("Synced ✓");
-    } catch (e) { setSync("Offline — saved on this device"); }
+    } catch (e) {
+      setSync("Offline — saved on this device, will retry");
+    } finally {
+      syncing = false;
+      if (again) { again = false; syncNow(); }
+    }
   }
-  let pushTimer;
-  function push() {
-    if (!CFG.SYNC_URL) return;
-    clearTimeout(pushTimer);
-    pushTimer = setTimeout(async () => {
-      try {
-        await fetch(CFG.SYNC_URL, { method: "POST", headers: { "Content-Type": "text/plain" },
-          body: JSON.stringify({ id: capId, done: state.done, updated: state.updated }) });
-        setSync("Synced ✓");
-      } catch (e) { setSync("Offline — will retry on next change"); }
-    }, 600);
-  }
+  $("#sync").addEventListener("click", syncNow);
+  window.addEventListener("online", syncNow);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) syncNow(); });
   function setSync(t) { $("#sync").textContent = t; }
 
   // ---------- rendering ----------
@@ -350,6 +393,7 @@
     const cur = statusOf(id);
     if (act === cur) delete state.done[id];                       // tap again to clear
     else state.done[id] = act === "na" ? "NA" : new Date().toISOString().slice(0, 10);
+    state.ts[id] = Date.now();                                    // per-item stamp used by sync
     naExpanded.delete(id);                                        // a card marked N/A starts collapsed
     save();
     rerenderKeepScroll();
@@ -505,7 +549,9 @@
   };
   $("#resetBtn").onclick = () => {
     if (!confirm("Clear all checklist progress for this CAP ID?")) return;
-    state = { done: {}, updated: 0 }; save(); renderChecklist(); updateProgress(); sheet(false); toast("Checklist reset");
+    const now = Date.now();
+    Object.keys(state.done).forEach(k => { delete state.done[k]; state.ts[k] = now; });   // keep stamps so the reset syncs
+    save(); renderChecklist(); updateProgress(); sheet(false); toast("Checklist reset");
   };
 
   function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); setTimeout(() => t.classList.remove("show"), 1800); }
